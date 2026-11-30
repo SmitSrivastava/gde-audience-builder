@@ -7,3 +7,4 @@
 - Use per-signal source demographic marginals, not the legacy shared-template cell table; explicitly label multidimensional independence assumptions and partial-age interpolation.
 - Compile supported audience editor shapes into the live planner contract; never use the bundled local sizing engine as a fallback for unvalidated requests.
 - Keep planner presentation separate from raw provider diagnostics while retaining neutral availability notices and planning assumptions, so copy changes never change sizing or imply verified person-level measurement.
+- Internal planner rule and configuration tables are backend-only with no client policies; verify permissions using the database regression test so public planning cannot mutate or expose raw rules.

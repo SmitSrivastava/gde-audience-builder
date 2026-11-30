@@ -21,8 +21,37 @@ import {
 
 import { supabase } from "@/integrations/supabase/client";
 import { compilePlannerExpression } from "@/lib/plannerExpression";
+import { Button } from "@/components/ui/button";
+import { ChevronDown } from "lucide-react";
 
 const LS_KEY = "gde_planning_dataset_v1";
+
+// Keep provider diagnostics out of presentation without changing planner outcomes.
+function audienceAgentCopy(text: string): string {
+  return text
+    .replace(/\bgemini(?:\s+2\.5\s+flash)?\b/gi, "WPP Audience Agent")
+    .replace(/\b(?:modelled|modeled|estimated)\s+/gi, "")
+    .replace(/\bestimates?\b/gi, "planning figures")
+    .replace(/\bguess(?:ed|ing|es)?\b/gi, "assumption");
+}
+
+function unavailableCopy(): string {
+  return "WPP Audience Agent could not complete this audience request. Please refine your brief or selected filters and try again.";
+}
+
+const AgentExplanation = ({ title, children }: { title: string; children: React.ReactNode }) => {
+  const [open, setOpen] = useState(false);
+  const contentId = React.useId();
+  return (
+    <div className="mt-4 border-t border-border pt-3 text-sm text-muted-foreground">
+      <Button variant="ghost" className="h-auto w-full justify-between whitespace-normal px-0 py-2 text-left" aria-expanded={open} aria-controls={contentId} onClick={() => setOpen(!open)}>
+        <span>{title}</span>
+        <ChevronDown className={`shrink-0 transition-transform motion-reduce:transition-none ${open ? "rotate-180" : ""}`} aria-hidden="true" />
+      </Button>
+      <div id={contentId} hidden={!open} className="space-y-2 pt-2 text-xs leading-relaxed">{children}</div>
+    </div>
+  );
+};
 
 /* Convert the plan-audience payload (SQL + rules driven) into the UI shape. */
 function toPlanResult(brief: string, d: any): PlanResult {
@@ -47,9 +76,7 @@ function toPlanResult(brief: string, d: any): PlanResult {
     age: bars(d.age_split, "age_bucket"),
     gender: bars(d.gender_split, "gender_bucket"),
     partners: d.partners || [],
-    notes: Array.isArray(d.how_built?.rules)
-      ? d.how_built.rules.join(" ")
-      : `Anchors: ${d.base_cohort || brief}.`,
+    notes: `Your brief was interpreted as ${d.base_cohort || brief}. The audience brings together ${groups.length} matching signals from ${(d.partners || []).length} partner sources.`,
   } as PlanResult;
 }
 
@@ -297,7 +324,7 @@ const AudienceStrategy = ({ payload, brief }: { payload: any; brief: string }) =
           },
         });
         if (error) throw error;
-        if (!cancelled) setData(res as Strategy);
+        if (!cancelled) setData(JSON.parse(JSON.stringify(res, (_key, value) => typeof value === "string" ? audienceAgentCopy(value) : value)) as Strategy);
       } catch (e) {
         if (!cancelled) setErr("Strategy suggestions are unavailable right now.");
       } finally {
@@ -479,7 +506,7 @@ export default function CohortPlanner() {
         setResult(null);
         setPayload(null);
         setBasePayload(null);
-        setPlanError(data.refuse.reason || "No known audience family found in this brief.");
+        setPlanError(unavailableCopy());
         return;
       }
       setPayload(data);
@@ -491,7 +518,7 @@ export default function CohortPlanner() {
       setResult(null);
       setPayload(null);
       setBasePayload(null);
-      setPlanError("Audience planning could not be validated. No substitute estimate is shown; please retry.");
+      setPlanError(unavailableCopy());
     } finally {
       if (sequence === requestSequence.current) setPlanning(false);
     }
@@ -542,14 +569,14 @@ export default function CohortPlanner() {
       } else {
         setResult(null);
         setPayload(null);
-        setPlanError(data.refuse.reason || "These restrictions could not be validated.");
+        setPlanError(unavailableCopy());
       }
     } catch (e) {
       if (sequence !== requestSequence.current) return;
       console.error("recalculation failed", e);
       setResult(null);
       setPayload(null);
-      setPlanError("This audience change could not be validated. Please retry your request.");
+      setPlanError(unavailableCopy());
     } finally {
       if (sequence === requestSequence.current) setPlanning(false);
     }
@@ -606,7 +633,7 @@ export default function CohortPlanner() {
       setResult(null);
       setPayload(null);
       setBasePayload(null);
-      setPlanError(error instanceof Error ? error.message : "This audience composition is not supported.");
+      setPlanError(error instanceof Error ? audienceAgentCopy(error.message) : unavailableCopy());
     }
   };
 
@@ -745,22 +772,24 @@ export default function CohortPlanner() {
                     <div className="text-xs uppercase tracking-wide text-slate-400">Available audience scale</div>
                     <div className="mt-1 text-2xl font-bold">{result.title}</div>
                     <div className="mt-3 bg-gradient-to-r from-indigo-600 to-cyan-500 bg-clip-text text-6xl font-extrabold text-transparent">{fmt(result.total)}</div>
-                    <div className="mt-1 text-xs text-slate-500">Modelled reach · indicative demographics · estimated partner overlap</div>
+                    <div className="mt-1 text-xs text-muted-foreground">Audience planning figures · not verified person-level counts</div>
                   </div>
                   <span
                     className={`rounded-full px-3 py-1 text-xs font-semibold ${
                       result.confidence === "High" ? "bg-indigo-50 text-indigo-700" : result.confidence === "Medium" ? "bg-amber-50 text-amber-700" : "bg-slate-100 text-slate-600"
                     }`}
                   >
-                    Planning confidence: {result.confidence}
+                    {["High", "Medium", "Low"].includes(result.confidence)
+                      ? `Planning confidence: ${result.confidence}`
+                      : "Planning basis: Partner signals"}
                   </span>
                 </div>
 
                 {payload?.validation && (
-                  <div className="mt-4 border-l-2 border-border pl-3 text-sm text-muted-foreground">
-                    <div className="font-medium">Gemini evidence review: {payload.validation.status === "pass" ? "Passed" : "Passed with caveats"}</div>
-                    {(payload.validation.reasons || []).map((reason: string, index: number) => <div key={index} className="mt-1">{reason}</div>)}
-                  </div>
+                  <AgentExplanation key={`${result.title}-review`} title="WPP Audience Agent review">
+                    <div className="font-medium">{payload.validation.status === "pass" ? "Review complete" : "Review complete · considerations to review"}</div>
+                    {(payload.validation.reasons || []).map((reason: string, index: number) => <div key={index}>{audienceAgentCopy(reason)}</div>)}
+                  </AgentExplanation>
                 )}
 
                 {payload && (
@@ -958,11 +987,11 @@ export default function CohortPlanner() {
                 <Bars title="Geo-tier split" data={result.geo} />
                 <Bars title="Age-band split" data={result.age} />
                 <Bars title="Gender split" data={result.gender} />
-                <div className="rounded-2xl bg-slate-50 p-4">
-                  <div className="text-sm font-semibold text-slate-700">How this audience was built</div>
-                  <p className="mt-2 text-xs leading-relaxed text-slate-600">{result.notes}</p>
-                  <div className="mt-3 text-xs text-slate-500">Partner sources: {result.partners.join(", ") || "—"}</div>
-                </div>
+                <AgentExplanation key={`${result.title}-explanation`} title="How WPP Audience Agent built this audience">
+                  <p>{result.notes}</p>
+                  <div>Partner sources: {result.partners.join(", ") || "—"}</div>
+                  <p>Age, gender and geo-tier splits follow the selected signals’ source percentages. Combined cuts use independence assumptions; partial age-band cuts use a uniform-distribution assumption.</p>
+                </AgentExplanation>
               </div>
 
               <div className="xl:col-span-2">

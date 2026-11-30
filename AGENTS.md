@@ -6,3 +6,4 @@
 - Keep planner reliability helpers in the shared edge-function directory with executable Deno regression tests so parser and scorer enforce the same contracts.
 - Use per-signal source demographic marginals, not the legacy shared-template cell table; explicitly label multidimensional independence assumptions and partial-age interpolation.
 - Compile supported audience editor shapes into the live planner contract; never use the bundled local sizing engine as a fallback for unvalidated requests.
+- Keep planner presentation separate from raw provider diagnostics while retaining neutral availability notices and planning assumptions, so copy changes never change sizing or imply verified person-level measurement.

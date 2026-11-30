@@ -2,7 +2,7 @@
 
 ## Selected database security findings
 - [x] Restrict 22 internal rule/configuration tables to trusted backend services and verify permissions
-- [ ] Restrict signal, partner, seed_chip and attribute_catalog — awaiting confirmation for catalogue-upload and live-detail access changes
+- [x] Restrict signal, partner, seed_chip and attribute_catalog; preserve read-only planner summaries and block unrestricted catalogue changes
 
 ## Planner reliability
 - [x] Ground each query in reviewed signal roles; exclude unrelated/proxy rows

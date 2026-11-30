@@ -6,6 +6,7 @@ import { useToast } from '@/hooks/use-toast';
 import { allAudiences, audienceQueryConfigs, defaultQueryConfig, ALL_PARTNERS, fieldToPartners } from '@/data/audiences';
 import { useSavedAudiences } from '@/contexts/SavedAudiencesContext';
 import { supabase } from '@/integrations/supabase/client';
+import { getPlannerMetadata } from '@/lib/plannerMetadata';
 
 interface QueryRule { id: string; field: string; operator: string; value: string; logic: 'AND' | 'OR'; }
 
@@ -153,9 +154,11 @@ const CreateAudience = () => {
   const [catalogFields, setCatalogFields] = useState<string[]>([]);
 
   useEffect(() => {
-    supabase.from('attribute_catalog').select('field').limit(2000).then(({ data }) => {
-      if (data) setCatalogFields([...new Set(data.map(d => d.field))]);
-    });
+    let cancelled = false;
+    getPlannerMetadata().then((data) => {
+      if (!cancelled) setCatalogFields(data.fields);
+    }).catch(() => { /* Existing standard fields remain available. */ });
+    return () => { cancelled = true; };
   }, []);
 
   const fieldOptions = useMemo(() => {

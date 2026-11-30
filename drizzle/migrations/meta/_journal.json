@@ -8,6 +8,13 @@
       "when": 1796035290968,
       "tag": "0000_protect_selected_internal_planner_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796035593740,
+      "tag": "0001_protect_remaining_catalogue_tables",
+      "breakpoints": true
     }
   ]
 }

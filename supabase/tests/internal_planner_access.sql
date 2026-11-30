@@ -5,10 +5,10 @@ DECLARE
   target text;
   client_role text;
   action text;
-  targets constant text[] := ARRAY['reliability_rule','india_pop_cap','intra_overlap_rule','family','modifier_op','join_op','signal_cell','golden_test','dimension_token','layer','nesting_rule','partner_universe','age_bucket','partner_rho','gender_bucket','and_intersect_rho','vertex_config','family_pair_rho','synonym','geo_tier','hard_rule','city_tier'];
+  targets constant text[] := ARRAY['reliability_rule','india_pop_cap','intra_overlap_rule','family','modifier_op','join_op','signal_cell','golden_test','dimension_token','layer','nesting_rule','partner_universe','age_bucket','partner_rho','gender_bucket','and_intersect_rho','vertex_config','family_pair_rho','synonym','geo_tier','hard_rule','city_tier','signal','partner','seed_chip','attribute_catalog'];
 BEGIN
-  IF cardinality(targets) <> 22 THEN
-    RAISE EXCEPTION 'Exactly 22 approved internal tables must be covered';
+  IF cardinality(targets) <> 26 THEN
+    RAISE EXCEPTION 'Exactly 26 approved internal tables must be covered';
   END IF;
   FOREACH target IN ARRAY targets LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = target AND c.relrowsecurity) THEN
@@ -28,6 +28,6 @@ BEGIN
       END IF;
     END LOOP;
   END LOOP;
-  RAISE NOTICE 'PASS: 22 tables protected; 176 client permissions denied; 88 backend permissions retained';
+  RAISE NOTICE 'PASS: 26 tables protected; 208 client permissions denied; 104 backend permissions retained';
 END
 $test$;

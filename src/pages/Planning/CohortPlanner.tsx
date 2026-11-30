@@ -21,6 +21,7 @@ import {
 
 import { supabase } from "@/integrations/supabase/client";
 import { compilePlannerExpression } from "@/lib/plannerExpression";
+import { getPlannerMetadata } from "@/lib/plannerMetadata";
 import { Button } from "@/components/ui/button";
 import { ChevronDown } from "lucide-react";
 
@@ -425,14 +426,6 @@ export default function CohortPlanner() {
 
 
   useEffect(() => {
-    supabase.from("seed_chip").select("chip_label").then(({ data }) => {
-      const labels = (data || []).map((c: any) => c.chip_label).filter(Boolean);
-      if (labels.length) setChips(labels);
-    });
-  }, []);
-
-
-  useEffect(() => {
     try {
       const raw = localStorage.getItem(LS_KEY);
       if (raw) {
@@ -446,13 +439,18 @@ export default function CohortPlanner() {
 
   const [liveStats, setLiveStats] = useState<{ signals: number; partners: number } | null>(null);
   useEffect(() => {
+    let cancelled = false;
     (async () => {
-      const [{ count }, { data: p }] = await Promise.all([
-        supabase.from("signal").select("master_signal_id", { count: "exact", head: true }),
-        supabase.from("partner").select("partner_name"),
-      ]);
-      if (count) setLiveStats({ signals: count, partners: (p || []).length });
+      try {
+        const metadata = await getPlannerMetadata();
+        if (cancelled) return;
+        setLiveStats({ signals: metadata.signals, partners: metadata.partners });
+        if (metadata.chips.length) setChips(metadata.chips);
+      } catch {
+        // Keep existing examples when the summary service is unavailable.
+      }
     })();
+    return () => { cancelled = true; };
   }, []);
 
   const stats = useMemo(() => datasetStats(rows), [rows]);

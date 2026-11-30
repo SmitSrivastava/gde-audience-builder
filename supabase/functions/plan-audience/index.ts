@@ -6,7 +6,12 @@ import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.45.4";
 import { CORS, embed } from "../_shared/vertex.ts";
 import { canonicalAnchor, semanticIrKey } from "../_shared/query-normalization.ts";
-import { booleanReach, capParts, reconcileUnion } from "../_shared/audience-algebra.ts";
+import { booleanReach, conceptReach, capParts, reconcileUnion } from "../_shared/audience-algebra.ts";
+import { requestSchema, irSchema, restrictDimensions, unsupportedScope, ageWeight, validateOutput } from "../_shared/planning-contract.ts";
+import { incomeInterval, incomeBandIncluded } from "../_shared/income-constraint.ts";
+import { DEMOGRAPHIC_COLUMNS, sourceCells } from "../_shared/source-demographics.ts";
+import { mergeExclusiveBands } from "../_shared/signal-bands.ts";
+import { selectEvidence, retrievalCategories, reviewOutput, REVIEW_VERSION } from "../_shared/evidence-review.ts";
 
 function normBrief(s: string) {
   return s.toLowerCase().replace(/[^a-z0-9+]+/g, " ").replace(/\s+/g, " ").trim();
@@ -27,6 +32,7 @@ type IR = {
     age_bucket: string[];
     gender_bucket: string[];
     city: string | null;
+    region?: string | null;
     above_age: number | null;
   };
   exclusions?: string[];
@@ -55,7 +61,7 @@ const FILLER = new Set([
   "who","that","those","and","or","the","a","an","of","for","in","with","lovers","fans",
 ]);
 const B2B_PARTNERS = new Set(["IndiaMart"]);
-const INCOME_RE = /\b(income|salary|salaried|earning|lpa|lakhs?|lacs?|hni|affluent|affluence|nccs)\b/i;
+const INCOME_RE = /\b(income|salary|salaried|earning|lpa|lakhs?|lacs?)\b/i;
 const B2B_RE = /(b2b|business|wholesale|supplier|suppliers|rfq|distributor|manufacturer|bulk|trade)/i;
 function isB2BRow(r: any) {
   if (B2B_PARTNERS.has(String(r.partner_name))) return true;
@@ -66,7 +72,7 @@ function cleanPhrase(s: string) {
     .split(/[\s/]+/).filter((w) => w && !FILLER.has(w)).join(" ").trim();
 }
 // Canonical vocabulary per family, filled once per request from `synonym` + `family`.
-let FAMILY_VOCAB: Record<string, string[]> = {};
+
 async function loadFamilyVocab(sb: SupabaseClient) {
   const [{ data: syns }, { data: fams }] = await Promise.all([
     sb.from("synonym").select("token, family, role"),
@@ -83,11 +89,11 @@ async function loadFamilyVocab(sb: SupabaseClient) {
     if (!t) continue;
     map[k] = [...new Set([...(map[k] || []), t])];
   }
-  FAMILY_VOCAB = map;
+  return map;
 }
 function anchorQueryText(anchor: Anchor) {
-  const fam = String(anchor.family || "").toLowerCase();
-  const canon = FAMILY_VOCAB[fam] || [];
+  // Broad family synonyms must not change a specific persona into an entire sector.
+  const canon: string[] = [];
   const own = [canonicalAnchor(anchor.canonical)].map(cleanPhrase).filter(Boolean);
   const words = [...new Set([...canon, ...own])];
   return (words.join(" ") || cleanPhrase(anchor.canonical) || anchor.canonical).trim();
@@ -95,106 +101,26 @@ function anchorQueryText(anchor: Anchor) {
 
 
 
-/* ---------------- deterministic fallback parser (only if Vertex is down) ---------------- */
-async function pass1(sb: SupabaseClient, brief: string): Promise<IR | null> {
-  const n = normBrief(brief);
-  const [{ data: syns }, { data: mods }, { data: dims }, { data: cities }] = await Promise.all([
-    sb.from("synonym").select("token, family, role, weight"),
-    sb.from("modifier_op").select("token, op, scale_param"),
-    sb.from("dimension_token").select("token, dim, maps_to"),
-    sb.from("city_tier").select("city_name, normalized_city, geo_tier"),
-  ]);
-  const has = (t: string) => new RegExp(`(^| )${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`).test(n);
-
-  const anchors: Anchor[] = [];
-  const seenFam = new Set<string>();
-  for (const s of (syns || []).filter((x: any) => x.role === "anchor")
-    .sort((a: any, b: any) => String(b.token).length - String(a.token).length)) {
-    const tok = String(s.token).toLowerCase();
-    if (!has(tok)) continue;
-    if (seenFam.has(s.family)) {
-      const a = anchors.find((x) => x.family === String(s.family).toLowerCase());
-      if (a && !a.tokens.includes(tok)) a.tokens.push(tok);
-      continue;
-    }
-    seenFam.add(String(s.family).toLowerCase());
-    anchors.push({
-      id: `a${anchors.length + 1}`, canonical: tok, family: String(s.family).toLowerCase(),
-      role: anchors.length ? "and" : "primary", tokens: [tok],
-    });
-  }
-  if (PLATFORM_RE.test(n) && !anchors.some((a) => PLATFORM_RE.test(a.canonical))) {
-    anchors.unshift({
-      id: "a0", canonical: "quick commerce", family: "grocery_retail", role: "primary",
-      tokens: ["quick commerce", "qcommerce", "q-commerce", "instant delivery"],
-    });
-    anchors.forEach((a, i) => { a.id = `a${i + 1}`; a.role = i === 0 ? "primary" : "and"; });
-  }
-  if (!anchors.length) return null;
-
-  const modifiers: Modifier[] = [];
-  for (const m of mods || []) {
-    const tok = String(m.token).toLowerCase();
-    if (has(tok)) modifiers.push({ token: tok, op: m.op, param: m.scale_param ?? 0.12, applies_to: [anchors[0].id] });
-  }
-
-  const dimensions: IR["dimensions"] = { geo_tier: [], age_bucket: [], gender_bucket: [], city: null, above_age: null };
-  const push = (arr: string[], v: string) => { if (v && !arr.includes(v)) arr.push(v); };
-  for (const d of dims || []) {
-    const tok = String(d.token).toLowerCase();
-    if (!has(tok)) continue;
-    const dim = String(d.dim).toLowerCase();
-    const targets = String(d.maps_to).split(/[,|]/).map((x) => x.trim()).filter(Boolean);
-    if (dim.startsWith("geo")) targets.forEach((t) => push(dimensions.geo_tier, t));
-    else if (dim.startsWith("gender")) targets.forEach((t) => push(dimensions.gender_bucket, t));
-    else if (dim.startsWith("age")) targets.forEach((t) => push(dimensions.age_bucket, t));
-  }
-  const above = n.match(/(?:above|over|older than)\s+(\d{2})/) || n.match(/(\d{2})\s*\+/);
-  const ageNum = above ? Number(above[1]) : NaN;
-  if (!Number.isNaN(ageNum) && ageNum >= 18 && ageNum <= 60) {
-    dimensions.above_age = ageNum;
-    dimensions.age_bucket = AGE_ORDER.slice(1);
-  }
-  for (const c of cities || []) {
-    const key = String(c.normalized_city || c.city_name || "").toLowerCase();
-    if (key && has(key)) { dimensions.city = String(c.city_name); break; }
-  }
-  const joinAnd = /\bAND\b/.test(n) && anchors.length >= 2;
-  // This keyword fallback cannot split a multi-part request. Rather than size
-  // one side and present it as the whole answer, say so.
-  const sides = n.split(/\s+OR\s+/).filter(Boolean).length;
-  const unresolved = (sides > 1 && anchors.length < sides) || (/\bAND\b/.test(n) && anchors.length < 2);
-  return {
-    join: joinAnd ? "AND" : "OR",
-    anchors, modifiers, dimensions,
-    mode: "expected",
-    refuse: unresolved
-      ? { flag: true, reason: "Only part of this request could be recognised, so no number is shown. Try naming each audience separately." }
-      : { flag: false, reason: null },
-  };
-}
-
 /* ------------------------------------- handler ------------------------------------- */
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+  const url = Deno.env.get("SUPABASE_URL");
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !key) return new Response(JSON.stringify({ error: "Planning service unavailable" }), { status: 503, headers: CORS });
+  const sb = createClient(url, key);
   try {
-    const body = await req.json();
+    const parsed = requestSchema.safeParse(await req.json());
+    if (!parsed.success) return new Response(JSON.stringify({ error: "Invalid planner request", details: parsed.error.flatten().fieldErrors }), { status: 400, headers: { ...CORS, "Content-Type": "application/json" } });
+    const body = parsed.data;
     let ir: IR | null = body.query_ir ?? null;
     const brief: string = body.brief ?? "";
     let source = ir ? "client" : "";
 
-    // Filter slice: same parse, dimensions overridden by the page filters.
+    // Page filters intersect the original brief; clearing a page filter restores the brief.
     if (ir && body.filters) {
-      ir = {
-        ...ir,
-        dimensions: {
-          ...ir.dimensions,
-          geo_tier: body.filters.geo_tier?.length ? body.filters.geo_tier : [],
-          age_bucket: body.filters.age_bucket?.length ? body.filters.age_bucket : [],
-          gender_bucket: body.filters.gender_bucket?.length ? body.filters.gender_bucket : [],
-        },
-      };
+      const cut = restrictDimensions(irSchema.parse(ir).dimensions, body.filters);
+      if (cut.empty) return new Response(JSON.stringify({ refuse: { flag: true, reason: "These filters conflict with the original audience request. No matching audience is shown." }, people_reach: 0 }), { headers: { ...CORS, "Content-Type": "application/json" } });
+      ir = { ...ir, dimensions: cut.dimensions };
       source = "filter";
     }
 
@@ -209,7 +135,7 @@ serve(async (req) => {
           body: JSON.stringify({ brief }),
         });
         const vj = await vr.json().catch(() => ({}));
-        if (vj?.query_ir?.anchors?.length) {
+        if (vj?.query_ir?.anchors?.length || vj?.query_ir?.refuse?.flag) {
           ir = vj.query_ir as IR;
           source = vj.cached ? "cache" : "gemini";
         }
@@ -217,13 +143,9 @@ serve(async (req) => {
         console.error("vertex-parse unavailable", e);
       }
       if (!ir) {
-        const p1 = await pass1(sb, brief);
-        if (p1) { ir = p1; source = "rules"; }
-      }
-      if (!ir) {
         return new Response(JSON.stringify({
-          refuse: { flag: true, reason: "No known audience family found in this brief. Try a product or category noun, e.g. skincare, snacks, quick commerce." },
-          people_reach: 0, source: "refuse",
+          refuse: { flag: true, reason: "Your request could not be interpreted reliably. No local or partial estimate is substituted; please retry." },
+          people_reach: 0, source: "unavailable",
         }), { headers: { ...CORS, "Content-Type": "application/json" } });
       }
     }
@@ -234,8 +156,24 @@ serve(async (req) => {
       });
     }
 
-    ir = JSON.parse(semanticIrKey(ir)) as IR;
-const ENGINE_VERSION = "v28-exclusive-bands-sum";
+    ir = irSchema.parse(JSON.parse(semanticIrKey(ir))) as IR;
+    const scopeError = unsupportedScope(irSchema.parse(ir).dimensions);
+    if (scopeError || (ir.dimensions.above_age != null && ir.dimensions.above_age >= 47)) return new Response(JSON.stringify({ refuse: { flag: true, reason: scopeError || "The open-ended 47+ bucket cannot support this exact age threshold. Select a documented age band instead." }, people_reach: 0, query_ir: ir }), { headers: { ...CORS, "Content-Type": "application/json" } });
+    const ENGINE_VERSION = "v33-balanced-retrieval";
+    // Fingerprint source metadata and modelling rules, not just the user sentence.
+    const catalogue: Array<Record<string, any>> = [];
+    for (let page = 0; ; page++) {
+      const { data, error } = await sb.from("signal").select("master_signal_id,signal,category,sub_category,partner_name,volume,reliability,product_families,platform_tags,row_role,pct_metro,pct_tier1,pct_tier2,pct_tier3,pct_female,pct_male,pct_others,pct_lt22,pct_23_28,pct_29_34,pct_35_40,pct_41_46,pct_47plus").order("master_signal_id").range(page * 1000, page * 1000 + 999);
+      if (error) throw new Error("Catalogue revision unavailable");
+      catalogue.push(...(data || []));
+      if ((data || []).length < 1000) break;
+    }
+    const ruleSnapshot = await Promise.all(["partner_universe", "partner_rho", "intra_overlap_rule", "and_intersect_rho", "india_pop_cap", "family", "synonym"].map(async (table) => {
+      const { data, error } = await sb.from(table).select("*");
+      if (error) throw new Error("Audience rules unavailable");
+      return (data || []).map((r) => JSON.stringify(r)).sort();
+    }));
+    const dataRevision = await sha256(JSON.stringify([catalogue, ruleSnapshot]));
     const evidence: "actual" | "intent" | null =
       body.evidence === "actual" || body.evidence === "intent" ? body.evidence : null;
     const disabledIds = Array.isArray(body.disabled_ids)
@@ -245,24 +183,42 @@ const ENGINE_VERSION = "v28-exclusive-bands-sum";
       ? body.extra_ids.map(String).sort()
       : [];
     const irHash = await sha256(
-      ENGINE_VERSION + semanticIrKey(ir as unknown as Record<string, unknown>) + JSON.stringify(body.baseline ?? null) + String(evidence) + JSON.stringify(disabledIds) + JSON.stringify(extraIds),
+      ENGINE_VERSION + dataRevision + semanticIrKey(ir as unknown as Record<string, unknown>) + String(evidence) + JSON.stringify(disabledIds) + JSON.stringify(extraIds),
     );
-    const cached = await sb.from("result_cache").select("payload").eq("query_ir_hash", irHash).maybeSingle();
-    if (cached.data?.payload) {
+    const cached = await sb.from("result_cache").select("payload,created_at").eq("query_ir_hash", irHash).maybeSingle();
+    if (cached.data?.payload && Date.now() - Date.parse(cached.data.created_at) < 300000) {
       return new Response(JSON.stringify({ ...cached.data.payload, source, cached: true }), {
         headers: { ...CORS, "Content-Type": "application/json" },
       });
     }
 
-    const payload = await plan(sb, ir, body.baseline ?? null, evidence, disabledIds, extraIds);
+    const payload = await plan(sb, ir, null, evidence, disabledIds, extraIds, catalogue);
+    let validation: { status: string; reasons: string[] };
+    if (payload.refuse?.flag) validation = { status: "blocked", reasons: [payload.refuse.reason || "Evidence unavailable"] };
+    else {
+      try {
+        const reviewInput = { query_ir: ir, base_cohort: payload.base_cohort, total: payload.total_people, actual: payload.actual_people, intent: payload.intent_people, geo: payload.geo_split, age: payload.age_split, gender: payload.gender_split, signals: [...(payload.matched_signals || []), ...(payload.suggested_signals || [])].filter((r: { selected: boolean }) => r.selected), limitations: ["Aggregate-signal reach is modelled, not identity-level deduplication", "Demographics use per-signal source marginals; multi-dimension intersections assume independence, not measured joint membership"] };
+        const reviewKey = `output-review:${await sha256(REVIEW_VERSION + JSON.stringify(reviewInput))}`;
+        const { data: reviewed } = await sb.from("result_cache").select("payload").eq("query_ir_hash", reviewKey).maybeSingle();
+        validation = reviewed?.payload?.validation || await reviewOutput(reviewInput);
+        if (!reviewed?.payload?.validation) await sb.from("result_cache").upsert({ query_ir_hash: reviewKey, query_ir: ir, payload: { validation } });
+      } catch (error) {
+        console.error("Output evidence review unavailable", error instanceof Error ? error.name : "unknown");
+        validation = { status: "unavailable", reasons: ["The independent Gemini evidence check is unavailable. Retry before using this estimate."] };
+      }
+    }
+    const checked = { ...payload, data_revision: dataRevision.slice(0, 12), validation, planning_confidence: "Modelled" };
+    if (validation.status === "blocked" || validation.status === "unavailable") {
+      return new Response(JSON.stringify({ refuse: { flag: true, reason: validation.reasons.join(" ") || "The audience could not be validated." }, people_reach: 0, query_ir: ir, validation, source, cached: false }), { headers: { ...CORS, "Content-Type": "application/json" } });
+    }
 
-    await sb.from("result_cache").upsert({ query_ir_hash: irHash, query_ir: ir, payload });
-    return new Response(JSON.stringify({ ...payload, source, cached: false }), {
+    await sb.from("result_cache").upsert({ query_ir_hash: irHash, query_ir: ir, payload: checked, created_at: new Date().toISOString() });
+    return new Response(JSON.stringify({ ...checked, source, cached: false }), {
       headers: { ...CORS, "Content-Type": "application/json" },
     });
   } catch (e) {
-    console.error("plan-audience failed", e);
-    return new Response(JSON.stringify({ error: String(e) }), {
+    console.error("plan-audience failed", e instanceof Error ? e.name : "unknown");
+    return new Response(JSON.stringify({ error: e instanceof Error && /source band|income value|percentage|demographic distribution/.test(e.message) ? e.message : "Planning could not be validated. Please retry." }), {
       status: 500, headers: { ...CORS, "Content-Type": "application/json" },
     });
   }
@@ -282,7 +238,7 @@ function classify(r: any): "actual" | "intent" {
   return "intent";
 }
 
-async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[], otherFamilies: string[]) {
+async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[], otherFamilies: string[], catalogue: Array<Record<string, any>> = []) {
   const isPlatform = PLATFORM_RE.test(anchor.canonical) || PLATFORM_RE.test(anchor.tokens.join(" "));
   const wantsB2B = B2B_RE.test([anchor.canonical, ...anchor.tokens, anchor.family].join(" "));
   const queryText = anchorQueryText(anchor);
@@ -294,7 +250,7 @@ async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[],
   });
   if (error) throw error;
 
-  let rows: any[] = [...(knn || [])].sort((a: any, b: any) =>
+  let rows: any[] = (knn || []).map((r: any) => ({ ...r, retrieval_core: true })).sort((a: any, b: any) =>
     Number(b.sim) - Number(a.sim) || String(a.master_signal_id).localeCompare(String(b.master_signal_id))
   );
 
@@ -313,13 +269,30 @@ async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[],
     );
     // Always seed the family's own consumer rows so two phrasings of the same
     // intent cannot land on wildly different candidate sets.
-    const familyFloor = [...exact].sort((a: any, b: any) => Number(b.volume) - Number(a.volume)).slice(0, 40);
-    const add = [...tokenHit, ...familyFloor];
+    const add = tokenHit;
     const seen = new Set(rows.map((r) => r.master_signal_id));
     for (const r of add) {
       if (seen.has(r.master_signal_id)) continue;
       seen.add(r.master_signal_id);
-      rows.push({ ...r, sim: 0.5 });
+      rows.push({ ...r, sim: 0.95, retrieval_core: true });
+    }
+  }
+
+  if (catalogue.length && !isPlatform) {
+    const counts = new Map<string, number>();
+    for (const row of catalogue) if (row.category) counts.set(row.category, (counts.get(row.category) || 0) + 1);
+    // Large generic categories are already covered by vectors/exact lexical matches.
+    // Small context categories keep admission stages and other low-volume evidence visible.
+    const categories = [...counts.keys()].filter((key) => (counts.get(key) || 0) <= 80).sort();
+    const contextKey = `context:${await sha256(REVIEW_VERSION + anchor.canonical + JSON.stringify(categories))}`;
+    const { data: cachedContext } = await sb.from("result_cache").select("payload").eq("query_ir_hash", contextKey).maybeSingle();
+    const selectedCategories: string[] = cachedContext?.payload?.categories || await retrievalCategories(anchor.canonical, categories);
+    if (!cachedContext?.payload?.categories) await sb.from("result_cache").upsert({ query_ir_hash: contextKey, query_ir: { concept: anchor.canonical }, payload: { categories: selectedCategories } });
+    if (selectedCategories.length) {
+      const { data, error } = await sb.from("signal").select("master_signal_id,partner_name,pii,signal,product_families,platform_tags,layer,sector,category,sub_category,volume,reliability").in("category", selectedCategories).gt("reliability", 0).gt("volume", 0).order("master_signal_id").limit(1000);
+      if (error) throw new Error("Contextual catalogue evidence unavailable");
+      const seen = new Set(rows.map((r) => r.master_signal_id));
+      for (const row of data || []) if (!seen.has(row.master_signal_id)) rows.push({ ...row, sim: 0.8 });
     }
   }
 
@@ -330,20 +303,19 @@ async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[],
     const { data: inc } = await sb.from("signal")
       .select("master_signal_id, partner_name, pii, signal, product_families, platform_tags, layer, sector, category, sub_category, volume, reliability")
       .gt("reliability", 0).ilike("signal", "%| Income%").limit(500);
-    const floor = Number(incomeText.match(/(\d+(?:\.\d+)?)\s*(?:lakhs?|lacs?|lpa)/i)?.[1] ?? NaN);
+    const interval = incomeInterval(anchor.canonical);
     const keep = (inc || []).filter((r: any) => {
       if (/home|property|ownership/i.test(`${r.signal} ${r.category}`)) return false;
-      if (!Number.isFinite(floor)) return true;
-      const low = Number(String(r.sub_category || "").match(/(\d+(?:\.\d+)?)/)?.[1] ?? NaN);
-      return Number.isFinite(low) && low >= floor;
+      if (interval) return incomeBandIncluded(String(r.signal), interval);
+      return /\bincome\b/i.test(incomeText);
     });
-    if (keep.length) rows = keep.map((r: any) => ({ ...r, sim: 0.95 }));
+    rows = keep.map((r: any) => ({ ...r, sim: 0.95 }));
   }
 
   // Business / RFQ supplier rows never belong in a consumer audience.
   if (!wantsB2B) {
     const consumer = rows.filter((r: any) => !isB2BRow(r));
-    if (consumer.length) rows = consumer;
+    rows = consumer;
   }
 
 
@@ -383,6 +355,22 @@ async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[],
     }
   }
 
+  rows = rows.filter((r) => Number.isFinite(Number(r.volume)) && Number(r.volume) > 0 && Number(r.reliability) > 0 && Number(r.reliability) <= 1);
+  const unique = new Map<string, any>();
+  for (const row of rows) unique.set(row.master_signal_id, row);
+  rows = [...unique.values()].sort((a, b) => Number(Boolean(b.retrieval_core)) - Number(Boolean(a.retrieval_core)) || Number(b.sim) - Number(a.sim) || String(a.master_signal_id).localeCompare(String(b.master_signal_id))).slice(0, 240);
+  if (rows.length) {
+    const fingerprint = await sha256(REVIEW_VERSION + canonicalAnchor(anchor.canonical) + JSON.stringify(rows.map((r) => [r.master_signal_id, r.signal, r.category, r.sub_category, r.partner_name, r.volume, r.reliability])));
+    const { data: prior } = await sb.from("result_cache").select("payload").eq("query_ir_hash", `evidence:${fingerprint}`).maybeSingle();
+    let decisions = prior?.payload?.decisions;
+    if (!Array.isArray(decisions)) {
+      decisions = await selectEvidence(anchor.canonical, rows);
+      await sb.from("result_cache").upsert({ query_ir_hash: `evidence:${fingerprint}`, query_ir: { concept: anchor.canonical }, payload: { decisions } });
+    }
+    const direct = new Set(decisions.filter((r: any) => r.role === "direct").map((r: any) => r.index));
+    rows = rows.filter((_r, index) => direct.has(index));
+  }
+
   // Anchor's own modifiers only.
   const myMods = mods.filter((m) => !m.applies_to?.length || m.applies_to.includes(anchor.id));
   const preMod: any[] = rows;
@@ -391,23 +379,11 @@ async function matchAnchor(sb: SupabaseClient, anchor: Anchor, mods: Modifier[],
   for (const m of myMods) {
     const t = squash(m.token);
     if (!t) continue;
-    const group = PREMIUM_GROUP.has(t) ? [...PREMIUM_GROUP] : [t];
-    let preferred = rows.filter((r) =>
-      group.some((g) => squash(`${r.signal} ${r.sub_category} ${r.category} ${r.product_families}`).includes(g))
-    );
-    // Semantic fallback inside this list only (affluent -> Luxury Skin Care).
-    if (!preferred.length && PREMIUM_GROUP.has(t)) {
-      try {
-        const [mv] = await embed(["premium luxury affluent high value"], "RETRIEVAL_QUERY");
-        const { data: near } = await sb.rpc("match_signals", {
-          query_embedding: JSON.stringify(mv), match_count: 200, min_sim: 0.5,
-        });
-        const ok = new Set((near || []).map((r: any) => r.master_signal_id));
-        preferred = rows.filter((r) => ok.has(r.master_signal_id));
-      } catch (_e) { /* fall through to scale */ }
-    }
-    if (preferred.length) { rows = preferred; nested = true; }
-    else scale = Math.min(scale, Number(m.param) || 0.12);
+    // A named modifier requires corresponding source evidence. Premium/luxury/
+    // affluence are not interchangeable, and missing evidence is never a 12% guess.
+    const preferred = rows.filter((r) => squash(`${r.signal} ${r.sub_category} ${r.category}`).includes(t));
+    rows = preferred;
+    nested = preferred.length > 0;
   }
 
   const hits: Hit[] = rows.map((r: any) => ({
@@ -437,70 +413,29 @@ async function sliceShares(
     return out;
   }
   for (const id of ids) out[id] = 0;
+  const cells = await cubeCells(sb, ids);
+  const full: Record<string, number> = {}, cut: Record<string, number> = {};
+  for (const c of cells) {
+    const id = c.master_signal_id;
+    full[id] = (full[id] || 0) + Number(c.volume || 0);
+    if (geos.length && !geos.includes(c.geo_tier)) continue;
+    if (ages.length && !ages.includes(c.age_bucket)) continue;
+    if (genders.length && !genders.includes(c.gender_bucket)) continue;
+    cut[id] = (cut[id] || 0) + Number(c.volume || 0) * ageWeight(c.age_bucket, above);
+  }
+  for (const id of ids) out[id] = full[id] > 0 ? Math.min(1, (cut[id] || 0) / full[id]) : 0;
+  return out;
+}
+
+async function cubeCells(sb: SupabaseClient, ids: string[]) {
+  const all: ReturnType<typeof sourceCells> = [];
   for (let i = 0; i < ids.length; i += 200) {
-    const chunk = ids.slice(i, i + 200);
-    const [full, cut] = await Promise.all([
-      sb.rpc("slice_signals", { ids: chunk, geos: null, ages: null, genders: null, above_age: null }),
-      sb.rpc("slice_signals", { ids: chunk, geos: geos.length ? geos : null, ages: ages.length ? ages : null, genders: genders.length ? genders : null, above_age: above }),
-    ]);
-    if (full.error) throw full.error;
-    if (cut.error) throw cut.error;
-    const f: Record<string, number> = {};
-    for (const s of full.data || []) f[s.master_signal_id] = Number(s.slice_volume) || 0;
-    for (const s of cut.data || []) {
-      const tot = f[s.master_signal_id] || 0;
-      out[s.master_signal_id] = tot > 0 ? Math.min(1, (Number(s.slice_volume) || 0) / tot) : 0;
-    }
+    const { data, error } = await sb.from("signal").select(DEMOGRAPHIC_COLUMNS)
+      .in("master_signal_id", ids.slice(i, i + 200)).order("master_signal_id");
+    if (error || (data || []).length !== ids.slice(i, i + 200).length) throw new Error("Source demographic evidence unavailable");
+    for (const row of data || []) all.push(...sourceCells(row as unknown as Record<string, unknown>));
   }
-  return out;
-}
-
-/**
- * "High (20-50 Lacs) | Income" -> { key: "income", lo: 20, hi: 50 }.
- * Returns null when the row is not a numeric band of a single variable.
- */
-function bandOf(name: string): { key: string; lo: number; hi: number } | null {
-  const raw = String(name || "").toLowerCase();
-  if (!raw) return null;
-  if (/\b(home|house|property|flat|apartment|loan|emi|price|spend|basket|aov|value)\b/.test(raw)) return null;
-  const key = raw.includes("|")
-    ? raw.split("|").pop()!.trim()
-    : raw.replace(/\(.*?\)/g, " ").replace(/[0-9.+]/g, " ").replace(/\b(very|high|mid|low|upper|lower|above|below|under|over|lacs?|lakhs?|lpa|yrs?|years?|age|band|bucket)\b/g, " ").replace(/\s+/g, " ").trim();
-  if (!key) return null;
-  const range = raw.match(/(\d+(?:\.\d+)?)\s*(?:[–—-]|\bto\b)\s*(\d+(?:\.\d+)?)/);
-  if (range) return { key, lo: Number(range[1]), hi: Number(range[2]) };
-  const open = raw.match(/(\d+(?:\.\d+)?)\s*\+/) ||
-    (/\b(very high|above|more than|greater than|over)\b/.test(raw) ? raw.match(/(\d+(?:\.\d+)?)/) : null);
-  if (open) return { key, lo: Number(open[1]), hi: Number.POSITIVE_INFINITY };
-  return null;
-}
-
-/**
- * Non-overlapping bands of the same variable within a partner are summed into a
- * single node so the headline adds them instead of nesting them.
- */
-function mergeExclusiveBands<T extends { partner: string; name: string; vol: number }>(items: T[]): T[] {
-  const buckets = new Map<string, T[]>();
-  const passthrough: T[] = [];
-  for (const it of items) {
-    const band = bandOf(it.name);
-    if (!band) { passthrough.push(it); continue; }
-    const k = `${it.partner}::${band.key}`;
-    buckets.set(k, [...(buckets.get(k) || []), it]);
-  }
-  const out = [...passthrough];
-  for (const group of buckets.values()) {
-    if (group.length < 2) { out.push(...group); continue; }
-    const sorted = [...group].sort((a, b) => bandOf(a.name)!.lo - bandOf(b.name)!.lo);
-    let exclusive = true;
-    for (let i = 1; i < sorted.length; i++) {
-      if (bandOf(sorted[i].name)!.lo < bandOf(sorted[i - 1].name)!.hi - 1e-9) { exclusive = false; break; }
-    }
-    if (!exclusive) { out.push(...group); continue; }
-    const largest = [...sorted].sort((a, b) => b.vol - a.vol)[0];
-    out.push({ ...largest, vol: sorted.reduce((s, x) => s + x.vol, 0) });
-  }
-  return out;
+  return all;
 }
 
 async function uniquePeopleForClass(
@@ -606,7 +541,7 @@ async function pairRho(sb: SupabaseClient, familyA: string, familyB: string) {
   return data?.[0] ? Number(data[0].rho_and_expected) : (familyA === familyB ? 0.75 : 0.12);
 }
 
-async function exclusionAnchors(sb: SupabaseClient, exclusions: string[]): Promise<Anchor[]> {
+async function exclusionAnchors(sb: SupabaseClient, exclusions: string[], FAMILY_VOCAB: Record<string, string[]>): Promise<Anchor[]> {
   if (!exclusions.length) return [];
   const { data } = await sb.from("synonym").select("token, family").eq("role", "anchor");
   return exclusions.map((value, index) => {
@@ -639,18 +574,10 @@ async function platformUniverse(sb: SupabaseClient, geos: string[], ages: string
     .eq("partner_name", "Zepto").eq("row_role", "intent").limit(400);
   const ids = (zrows || []).map((r: any) => r.master_signal_id);
   if (!ids.length || (!geos.length && !ages.length && !genders.length && above == null)) return total;
-  let f = 0, c = 0;
-  for (let i = 0; i < ids.length; i += 200) {
-    const chunk = ids.slice(i, i + 200);
-    const [full, cut] = await Promise.all([
-      sb.rpc("slice_signals", { ids: chunk, geos: null, ages: null, genders: null, above_age: null }),
-      sb.rpc("slice_signals", { ids: chunk, geos: geos.length ? geos : null, ages: ages.length ? ages : null, genders: genders.length ? genders : null, above_age: above }),
-    ]);
-    for (const s of full.data || []) f += Number(s.slice_volume) || 0;
-    for (const s of cut.data || []) c += Number(s.slice_volume) || 0;
-  }
-  const share = f > 0 ? Math.min(1, c / f) : 0;
-  return total * share;
+  const shares = await sliceShares(sb, ids, geos, ages, genders, above);
+  // Platform cube is a modelled shape, not a new independent buyer audience.
+  const mean = ids.reduce((sum: number, id: string) => sum + (shares[id] || 0), 0) / ids.length;
+  return total * mean;
 
 }
 
@@ -661,14 +588,11 @@ async function popSlice(sb: SupabaseClient, geos: string[], ages: string[], gend
     if (geos.length && !geos.includes(c.geo_tier)) continue;
     if (ages.length && !ages.includes(c.age_bucket)) continue;
     if (genders.length && !genders.includes(c.gender_bucket)) continue;
-    let w = 1;
-    if (above != null) {
-      if (c.age_bucket === "Less than 22") w = 0;
-      else if (c.age_bucket === "23-28") w = 0.5;
-    }
+    const w = ageWeight(c.age_bucket, above);
     pop += Number(c.india_18plus_ceiling) * w;
   }
-  return pop || 9.5e8;
+  if (!caps?.length) throw new Error("Population boundaries unavailable");
+  return pop;
 }
 
 // Bars come from the same cube cells that drive the headline. Each signal's cells are
@@ -678,22 +602,15 @@ async function splits(
   volOf: Record<string, number> = {},
 ) {
   const geo: Record<string, number> = {}, age: Record<string, number> = {}, gen: Record<string, number> = {};
-  for (let i = 0; i < ids.length; i += 200) {
-    const { data } = await sb.from("signal_cell")
-      .select("master_signal_id, geo_tier, age_bucket, gender_bucket, volume")
-      .in("master_signal_id", ids.slice(i, i + 200)).limit(60000);
-    const rows = data || [];
+  {
+    const rows = await cubeCells(sb, ids);
     const totals: Record<string, number> = {};
     for (const r of rows) totals[r.master_signal_id] = (totals[r.master_signal_id] || 0) + (Number(r.volume) || 0);
     for (const r of rows) {
       if (geos.length && !geos.includes(r.geo_tier)) continue;
       if (ages.length && !ages.includes(r.age_bucket)) continue;
       if (genders.length && !genders.includes(r.gender_bucket)) continue;
-      let w = 1;
-      if (above != null) {
-        if (r.age_bucket === "Less than 22") w = 0;
-        else if (r.age_bucket === "23-28") w = 0.5;
-      }
+      const w = ageWeight(r.age_bucket, above);
       const tot = totals[r.master_signal_id] || 0;
       const target = volOf[r.master_signal_id];
       const k = tot > 0 && target ? target / tot : 1;
@@ -725,24 +642,18 @@ async function plan(
   evidence: "actual" | "intent" | null = null,
   disabledIds: string[] = [],
   extraIds: string[] = [],
-) {
-  await loadFamilyVocab(sb);
+  catalogue: Array<Record<string, any>> = [],
+): Promise<Record<string, any>> {
+  const FAMILY_VOCAB = await loadFamilyVocab(sb);
   let geos = ir.dimensions.geo_tier || [];
 
-  if (ir.dimensions.city) {
-    const { data } = await sb.from("city_tier").select("geo_tier, city_name, normalized_city");
-    const key = ir.dimensions.city.toLowerCase();
-    const hit = (data || []).find((c: any) =>
-      c.city_name?.toLowerCase() === key || c.normalized_city?.toLowerCase() === key);
-    if (hit?.geo_tier) geos = [hit.geo_tier];
-  }
   const ages = ir.dimensions.age_bucket || [];
   const genders = ir.dimensions.gender_bucket || [];
   const above = ir.dimensions.above_age;
   const mods = ir.modifiers || [];
 
   const anchors = ir.anchors || [];
-  const productFamilies = anchors.filter((a) => !PLATFORM_RE.test(a.canonical)).map((a) => a.family).filter(Boolean);
+
 
   const disabled = new Set(disabledIds);
   const extra = new Set(extraIds);
@@ -751,10 +662,13 @@ async function plan(
   /* 1. match every anchor once */
   const matches: { anchor: Anchor; hits: Hit[]; isPlatform: boolean; scale: number; others: string[] }[] = [];
   for (const a of anchors) {
-    const others = PLATFORM_RE.test(a.canonical) ? productFamilies : [];
-    const m = await matchAnchor(sb, a, mods, others);
+    const samePiece = anchors.filter((b) => b.id !== a.id && (b.group ?? 0) === (a.group ?? 0) && !PLATFORM_RE.test(b.canonical));
+    const others = PLATFORM_RE.test(a.canonical) && (ir.join === "AND" || new Set(anchors.map((b) => b.group ?? 0)).size > 1) ? samePiece.map((b) => b.family) : [];
+    const m = await matchAnchor(sb, a, mods, others, catalogue);
     matches.push({ anchor: a, hits: m.hits, isPlatform: m.isPlatform, scale: m.scale, others });
   }
+
+  if (matches.some((m) => !m.hits.length)) return { query_ir: ir, refuse: { flag: true, reason: `No direct catalogue evidence supports ${matches.filter((m) => !m.hits.length).map((m) => m.anchor.canonical).join(", ")}. Adjacent categories and payer proxies are not substituted.` }, people_reach: 0 };
 
   /* 2. the matched table: what the planner actually sees and ticks */
   // Keep each anchor's selected population stable whether it is planned alone or
@@ -801,7 +715,7 @@ async function plan(
 
     if (m.isPlatform) {
       const capAll = await platformUniverse(sb, geos, ages, genders, above);
-      if (!m.others.length) actual = capAll;
+      // The platform universe is a ceiling, not a replacement for selected evidence.
       actual = Math.min(actual, capAll);
       total = Math.max(total, actual);
     }
@@ -831,9 +745,12 @@ async function plan(
     const grouped = groupIds.length > 1;
 
     const foldMeasure = async (pick: (s: typeof scored[number]) => number, onlyNonZero: boolean) => {
-      const groupValues: { value: number; family: string }[] = [];
+      const groupValues: { value: number; family: string; signature: string; concept: string }[] = [];
       for (const g of groupIds) {
-        const all = scored.filter((s) => groupOf(s) === g);
+        const operandKey = (s: typeof scored[number]) => canonicalAnchor(s.anchor.canonical) + JSON.stringify(mods.filter((m) => m.applies_to?.includes(s.anchor.id)).map((m) => [m.token, m.op, m.param]).sort());
+        const byConcept = new Map<string, typeof scored[number]>();
+        for (const s of scored.filter((s) => groupOf(s) === g)) byConcept.set(operandKey(s), s);
+        const all = [...byConcept.values()].sort((a, b) => operandKey(a).localeCompare(operandKey(b)));
         const parts = onlyNonZero ? all.filter((s) => pick(s) > 0) : all;
         if (!parts.length) continue;
         let value = pick(parts[0]);
@@ -842,18 +759,22 @@ async function plan(
           const rho = await pairRho(sb, fam, cur.anchor.family);
           // AND is calculated exactly once per measure. OR is then A+B-AND;
           // it never estimates overlap through a separate path.
-          const b = booleanReach(value, pick(cur), population, rho);
+          const b = parts.length === 2
+            ? conceptReach(operandKey(parts[0]), operandKey(cur), value, pick(cur), population, rho)
+            : booleanReach(value, pick(cur), population, rho);
           value = grouped || ir.join === "AND" ? b.intersection : b.union;
           fam = cur.anchor.family;
         }
-        groupValues.push({ value, family: fam });
+        const signature = parts.map(operandKey).join(" AND ");
+        if (!groupValues.some((x) => x.signature === signature)) groupValues.push({ value, family: fam, signature, concept: parts.length === 1 ? operandKey(parts[0]) : signature });
       }
       if (!groupValues.length) return 0;
+      groupValues.sort((a, b) => a.signature.localeCompare(b.signature));
       let out = groupValues[0].value;
       let fam = groupValues[0].family;
       for (const cur of groupValues.slice(1)) {
         const rho = await pairRho(sb, fam, cur.family);
-        out = booleanReach(out, cur.value, population, rho).union;
+        out = groupValues.length === 2 ? conceptReach(groupValues[0].concept, cur.concept, out, cur.value, population, rho).union : booleanReach(out, cur.value, population, rho).union;
         fam = cur.family;
       }
       return out;
@@ -863,22 +784,17 @@ async function plan(
     actualPeople = await foldMeasure((s) => s.actual, false);
     intentPeople = await foldMeasure((s) => s.intent, false);
 
-    // A class must never collapse to zero just because one side of the join has
-    // no rows of that class. Fold the class over the anchors that do carry it.
-    if (people > 0 && actualPeople <= 0) {
-      actualPeople = Math.min(await foldMeasure((s) => s.actual, true), people);
-      if (actualPeople > 0) classFallback.push("purchase-backed");
+    // Evidence parts cannot inflate an AND beyond any constituent audience.
+    actualPeople = Math.min(actualPeople, people);
+    intentPeople = Math.min(intentPeople, people);
+    // Mixed-evidence intersections may have no all-purchase or all-interest path.
+    // These are not fabricated as evidence-class counts.
+    if (people > actualPeople + intentPeople) {
+      return { query_ir: ir, refuse: { flag: true, reason: "This intersection combines different evidence types without a supported joint measurement. No artificial purchase/interest split is shown." }, people_reach: 0 };
     }
-    if (people > 0 && intentPeople <= 0) {
-      intentPeople = Math.min(await foldMeasure((s) => s.intent, true), people);
-      if (intentPeople > 0) classFallback.push("interest-backed");
-    }
-    // The headline is the union of the two full class counts.
-    people = Math.min(reconcileUnion(people, actualPeople, intentPeople), population);
 
-
-    for (const excluded of await exclusionAnchors(sb, ir.exclusions || [])) {
-      const matchedX = await matchAnchor(sb, excluded, [], []);
+    for (const excluded of await exclusionAnchors(sb, ir.exclusions || [], FAMILY_VOCAB)) {
+      const matchedX = await matchAnchor(sb, excluded, [], [], catalogue);
       // Excluded B must be the identical population returned when B is planned
       // alone: same ordering, same selection limit, same scaling and same classes.
       const excludedLive = [...matchedX.hits]
@@ -891,7 +807,9 @@ async function plan(
       const xActual = (await uniquePeopleForClass(sb, excludedLive.filter((h) => h.cls === "actual"), shares, ir.mode, population)) * matchedX.scale;
       const xIntent = (await uniquePeopleForClass(sb, excludedLive.filter((h) => h.cls === "intent"), shares, ir.mode, population)) * matchedX.scale;
       const xTotal = Math.min(reconcileUnion(rawXTotal * matchedX.scale, xActual, xIntent), population);
-      const rho = await pairRho(sb, scored[scored.length - 1].anchor.family, excluded.family);
+      if (!excludedLive.length) return { query_ir: ir, refuse: { flag: true, reason: `The exclusion ${excluded.canonical} has no supported catalogue evidence; it cannot be silently ignored.` }, people_reach: 0 };
+      const selfExcluded = scored.length === 1 && canonicalAnchor(scored[0].anchor.canonical) === canonicalAnchor(excluded.canonical);
+      const rho = selfExcluded ? 1 : await pairRho(sb, scored[scored.length - 1].anchor.family, excluded.family);
        people = booleanReach(people, xTotal, population, rho).difference;
        actualPeople = booleanReach(actualPeople, xActual, population, rho).difference;
        intentPeople = booleanReach(intentPeople, xIntent, population, rho).difference;
@@ -899,27 +817,36 @@ async function plan(
   }
 
   const liveHits = scored.flatMap((s) => s.live);
-  const evidenceHits = evidence ? liveHits.filter((h) => h.cls === evidence) : liveHits;
+  const uniqueLive = [...new Map(liveHits.map((hit) => [hit.master_signal_id, hit])).values()];
+  const evidenceHits = evidence ? uniqueLive.filter((h) => h.cls === evidence) : uniqueLive;
   const allIds = [...new Set(evidenceHits.map((h) => h.master_signal_id))];
   const volOf: Record<string, number> = {};
   for (const h of evidenceHits) volOf[h.master_signal_id] = peopleOf(h);
   const mix = await splits(sb, allIds, geos, ages, genders, above, volOf);
   const filtered = !!(geos.length || ages.length || genders.length || above != null);
-  const mixAll = filtered ? await splits(sb, allIds, [], [], [], null, volOf) : mix;
-  const keepShare = filtered && mixAll.total > 0 ? Math.min(1, mix.total / mixAll.total) : 1;
+
   const cap = await popSlice(sb, geos, ages, genders, above);
 
-  // Invariant: a narrowed audience can never exceed the unfiltered one.
-  if (baseline && Number(baseline.people_reach) > 0 && filtered) {
-    const ceiling = Number(baseline.people_reach) * keepShare;
-    ({ total: people, actual: actualPeople, intent: intentPeople } = capParts(people, actualPeople, intentPeople, ceiling));
-    actualPeople = Math.min(actualPeople, Number(baseline.actual_people || 0) * keepShare);
-    intentPeople = Math.min(intentPeople, Number(baseline.intent_people || 0) * keepShare);
+  if (filtered) {
+    const parent = await plan(sb, { ...ir, dimensions: { geo_tier: [], age_bucket: [], gender_bucket: [], city: null, region: null, above_age: null } }, null, null, disabledIds, extraIds, catalogue);
+    if (parent.refuse?.flag) return parent;
+    const ids = uniqueLive.map((hit) => hit.master_signal_id);
+    const volumes = Object.fromEntries(uniqueLive.map((hit) => [hit.master_signal_id, peopleOf(hit)]));
+    const cutMix = await splits(sb, ids, geos, ages, genders, above, volumes);
+    const wholeMix = await splits(sb, ids, [], [], [], null, volumes);
+    const retention = wholeMix.total > 0 ? Math.min(1, cutMix.total / wholeMix.total) : 0;
+    people = Number(parent.total_people || 0) * retention;
+    actualPeople = Number(parent.actual_people || 0) * retention;
+    intentPeople = Number(parent.intent_people || 0) * retention;
   }
 
   ({ total: people, actual: actualPeople, intent: intentPeople } = capParts(people, actualPeople, intentPeople, cap));
   people = Math.max(0, people);
 
+
+  people = Math.min(people, actualPeople + intentPeople);
+  const violations = validateOutput(people, actualPeople, intentPeople, cap, [Object.values(mix.geo), Object.values(mix.age), Object.values(mix.gen)]);
+  if (violations.length) return { query_ir: ir, refuse: { flag: true, reason: "The result failed consistency checks. No audience estimate is shown." }, people_reach: 0 };
 
   // The evidence toggle is a subset of the same result, never a new calculation.
   const headline = evidence === "actual" ? actualPeople : evidence === "intent" ? intentPeople : people;
@@ -930,6 +857,9 @@ async function plan(
 
   const rowOut = (r: Hit, selected: boolean) => ({
     audience_signal: r.signal,
+    category: r.category,
+    sub_category: r.sub_category,
+    evidence_role: "direct",
     sector: r.sector,
     layer: r.layer,
     partner_sources: r.partner_name,
@@ -938,7 +868,7 @@ async function plan(
     master_signal_id: r.master_signal_id,
     selected,
   });
-  const tableRows = tableByAnchor.flat()
+  const tableRows = [...new Map(tableByAnchor.flat().map((hit) => [hit.master_signal_id, hit])).values()]
     .filter((r) => !evidence || r.cls === evidence)
     .sort((a, b) => peopleOf(b) - peopleOf(a))
     .map((r) => rowOut(r, !disabled.has(r.master_signal_id)));
@@ -958,6 +888,7 @@ async function plan(
     ages.length ? ages.join(", ") : null,
     genders.length ? genders.join(", ") : null,
     ir.dimensions.city,
+    ir.dimensions.region,
     above != null ? `Above ${above}` : null,
   ].filter(Boolean);
 
@@ -1003,12 +934,14 @@ async function plan(
       exclusions: ir.exclusions || [],
       modifiers: mods,
       rules: [
+        "Reach is modelled from aggregate partner signals; charts use each signal’s own source percentages, normalized over available buckets. Multi-dimension filters assume independence rather than measured joint membership.",
+        ...(above != null ? ["The requested age threshold cuts through source age bands; the partial-band share is an explicit uniform-distribution approximation."] : []),
         `Your request was read as: ${baseCohort}`,
         `Focus applied: ${modLine}${dimBits.length ? ` · audience filters: ${dimBits.join(", ")}` : ""}`,
         `Matched against the partner catalogue: ${tableByAnchor.flat().length} audience signals found across ${
           [...new Set(evidenceHits.map((h) => h.partner_name))].length
         } data partners`,
-        `${liveHits.length} signals are counted in the audience shown${extra.size ? `, including ${extra.size} you added from expand selection` : ""}`,
+        `${uniqueLive.length} signals are counted in the audience shown${extra.size ? `, including ${extra.size} you added from expand selection` : ""}`,
         `Evidence mix: ${Math.round(actualPeople).toLocaleString("en-IN")} purchase-backed and ${
           Math.round(intentPeople).toLocaleString("en-IN")
         } interest-backed people`,
@@ -1016,7 +949,7 @@ async function plan(
           ? [`${classFallback.join(" and ")} evidence is not carried by every matched audience, so it is reported from the audiences that do carry it.`]
           : []),
         ...(exclusionLabel.length ? [`People also present in ${exclusionLabel.join(" and ")} are removed.`] : []),
-        `People are de-duplicated across partners before the reach is shown.`,
+        `Cross-partner overlap is estimated before reach is shown; person-level identity deduplication is not available in this catalogue.`,
       ],
 
     },

@@ -1,5 +1,15 @@
 # Roadmap
 
+## Planner reliability
+- [x] Ground each query in reviewed signal roles; exclude unrelated/proxy rows
+- [x] Validate supported dimensions and scoped Boolean requests without silently broadening
+- [x] Add identity, exclusion, numeric-partition, evidence and filter guardrails
+- [x] Add Gemini pre-display review that cannot invent or rewrite counts
+- [x] Run 38 unit tests and live UI regressions; document source-data limitations
+- [ ] Verified regional/city sizing — blocked by missing source geography distributions
+- [ ] Exact unique-person intersections and nested scoped estimates — blocked by missing identity/joint-overlap data
+- [ ] Certified full concept hierarchy and cohort definitions — requires partner-approved ontology metadata; Gemini classification is not certification
+
 - [x] Normalize equivalent audience phrases before Gemini and caching
 - [x] Canonicalize QueryIR and deterministic retrieval identity
 - [x] Deploy parser and planner with fresh cache versions

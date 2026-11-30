@@ -1,0 +1,8 @@
+# Architecture rules
+
+- Keep audience arithmetic deterministic and separate from Gemini semantic review; AI may flag evidence but must never invent reach or demographic percentages.
+- Treat unsupported geography, ambiguous constraint scope, missing evidence and incomplete model responses as explicit unavailable results rather than silently broader cohorts.
+- Version planner caches and semantic evidence reviews independently; candidate fingerprints must invalidate reviews when source signals change.
+- Keep planner reliability helpers in the shared edge-function directory with executable Deno regression tests so parser and scorer enforce the same contracts.
+- Use per-signal source demographic marginals, not the legacy shared-template cell table; explicitly label multidimensional independence assumptions and partial-age interpolation.
+- Compile supported audience editor shapes into the live planner contract; never use the bundled local sizing engine as a fallback for unvalidated requests.

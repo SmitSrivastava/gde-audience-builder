@@ -1,3 +1,4 @@
+import { bandOf } from "./signal-bands.ts";
 export type ReachParts = { total: number; actual: number; intent: number };
 
 const finite = (value: number) => Number.isFinite(value) ? Math.max(0, value) : 0;
@@ -35,6 +36,27 @@ export function booleanReach(left: number, right: number, population: number, rh
   };
   assertBooleanReach(result);
   return result;
+}
+
+/** Use certified numeric partitions or identical concepts, never a guessed category hierarchy. */
+export function conceptReach(leftName: string, rightName: string, left: number, right: number, population: number, rho: number): BooleanReach {
+  if (leftName === rightName) return booleanReach(left, right, population, 1);
+  const a = bandOf(leftName), b = bandOf(rightName);
+  if (a && b && a.key === b.key) {
+    if (a.hi <= b.lo || b.hi <= a.lo) {
+      if (left + right > population + 1) throw new Error("Exclusive bands exceed compatible universe");
+      return booleanReach(left, right, population, 0);
+    }
+    if (a.lo <= b.lo && a.hi >= b.hi) {
+      if (right > left + 1) throw new Error("Child band exceeds parent band");
+      return booleanReach(left, right, population, 1);
+    }
+    if (b.lo <= a.lo && b.hi >= a.hi) {
+      if (left > right + 1) throw new Error("Child band exceeds parent band");
+      return booleanReach(left, right, population, 1);
+    }
+  }
+  return booleanReach(left, right, population, rho);
 }
 
 export function unionFromIntersection(left: number, right: number, intersection: number) {

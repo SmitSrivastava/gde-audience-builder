@@ -45,3 +45,19 @@ Deno.test("semantic identity separates AND, OR, and exclusions", () => {
   assertEquals(andKey === orKey, false);
   assertEquals(orKey === notKey, false);
 });
+
+Deno.test("movie attendance synonyms preserve the same activity", () => {
+  assertEquals(normalizeAudienceBrief("India movie goers"), "india movie attendance");
+  assertEquals(normalizeAudienceBrief("South cinema goers"), "south movie attendance");
+});
+Deno.test("college persona is preserved rather than generalized to education", () => {
+  assertEquals(normalizeAudienceBrief("college students"), "college student");
+  assertEquals(normalizeAudienceBrief("undergraduates"), "college student");
+});
+Deno.test("and/or is one union operator, not a broken mixed join", () => {
+  assertEquals(normalizeAudienceBrief("skincare and/or beauty"), "skincare OR beauty");
+});
+Deno.test("regional constraints participate in cache identity", () => {
+  const base = { anchors: [{ canonical: "movie attendance", family: "entertainment" }], dimensions: {} };
+  assertEquals(semanticIrKey(base) === semanticIrKey({ ...base, dimensions: { region: "South India" } }), false);
+});

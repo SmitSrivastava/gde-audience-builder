@@ -9,8 +9,6 @@ import {
   parseCSV,
   getBundledRows,
   datasetStats,
-  runSearch,
-  runBuild,
   CORE_LIST,
   CORE_CATEGORIES,
   MODIFIERS,
@@ -22,6 +20,7 @@ import {
 } from "@/lib/planningEngine";
 
 import { supabase } from "@/integrations/supabase/client";
+import { compilePlannerExpression } from "@/lib/plannerExpression";
 
 const LS_KEY = "gde_planning_dataset_v1";
 
@@ -391,6 +390,7 @@ export default function CohortPlanner() {
   const [planError, setPlanError] = useState<string | null>(null);
   const [chips, setChips] = useState<string[]>(EXAMPLES);
   const fileRef = useRef<HTMLInputElement>(null);
+  const requestSequence = useRef(0);
   // Evidence toggle: restricts the whole page to purchase-backed or interest-backed people.
   const [evidence, setEvidence] = useState<"actual" | "intent" | null>(null);
   const [disabledSignalIds, setDisabledSignalIds] = useState<string[]>([]);
@@ -457,9 +457,13 @@ export default function CohortPlanner() {
     }
   };
 
-  const search = async (q: string) => {
+  const search = async (q: string, compiled?: ReturnType<typeof compilePlannerExpression>) => {
     if (!q.trim()) return;
+    const sequence = ++requestSequence.current;
     setQuery(q);
+    setResult(null);
+    setPayload(null);
+    setBasePayload(null);
     setPlanning(true);
     setPlanError(null);
     setFilters({ geo_tier: [], age_bucket: [], gender_bucket: [] });
@@ -467,8 +471,10 @@ export default function CohortPlanner() {
     setDisabledSignalIds([]);
     setExtraSignalIds([]);
     try {
-      const { data, error } = await supabase.functions.invoke("plan-audience", { body: { brief: q } });
+      const { data, error } = await supabase.functions.invoke("plan-audience", { body: compiled ? { query_ir: compiled } : { brief: q } });
+      if (sequence !== requestSequence.current) return;
       if (error) throw error;
+      if (data?.error) throw new Error(data.error);
       if (data?.refuse?.flag) {
         setResult(null);
         setPayload(null);
@@ -480,13 +486,14 @@ export default function CohortPlanner() {
       setBasePayload(data);
       setResult(toPlanResult(q, data));
     } catch (e) {
+      if (sequence !== requestSequence.current) return;
       console.error("plan-audience failed", e);
-      setResult(runSearch(rows, q));
+      setResult(null);
       setPayload(null);
       setBasePayload(null);
-      setPlanError("Live planning engine unavailable — showing local estimate.");
+      setPlanError("Audience planning could not be validated. No substitute estimate is shown; please retry.");
     } finally {
-      setPlanning(false);
+      if (sequence === requestSequence.current) setPlanning(false);
     }
   };
 
@@ -498,6 +505,7 @@ export default function CohortPlanner() {
     disabled?: string[];
     extra?: string[];
   }) => {
+    const sequence = ++requestSequence.current;
     const nextFilters = next.filters ?? filters;
     const nextEvidence = next.evidence !== undefined ? next.evidence : evidence;
     const nextDisabled = next.disabled ?? disabledSignalIds;
@@ -509,6 +517,7 @@ export default function CohortPlanner() {
     const base = basePayload || payload;
     if (!base?.query_ir) return;
     setPlanning(true);
+    setPlanError(null);
     try {
       const { data, error } = await supabase.functions.invoke("plan-audience", {
         body: {
@@ -524,15 +533,25 @@ export default function CohortPlanner() {
           },
         },
       });
+      if (sequence !== requestSequence.current) return;
       if (error) throw error;
+      if (data?.error) throw new Error(data.error);
       if (!data?.refuse?.flag) {
         setPayload(data);
         setResult(toPlanResult(query, data));
+      } else {
+        setResult(null);
+        setPayload(null);
+        setPlanError(data.refuse.reason || "These restrictions could not be validated.");
       }
     } catch (e) {
+      if (sequence !== requestSequence.current) return;
       console.error("recalculation failed", e);
+      setResult(null);
+      setPayload(null);
+      setPlanError("This audience change could not be validated. Please retry your request.");
     } finally {
-      setPlanning(false);
+      if (sequence === requestSequence.current) setPlanning(false);
     }
   };
 
@@ -579,10 +598,16 @@ export default function CohortPlanner() {
 
 
   const build = () => {
-    const labels: string[] = [];
-    const walk = (n: Expression) => (n.type === "BLOCK" ? labels.push(n.block.core_category) : n.children.forEach(walk));
-    walk(expr);
-    setResult(runBuild(rows, expr, Array.from(new Set(labels)).join(" + ") || "Custom Audience"));
+    try {
+      const compiled = compilePlannerExpression(expr);
+      const label = compiled.anchors.map((anchor) => anchor.canonical).join(` ${compiled.join} `);
+      void search(label, compiled);
+    } catch (error) {
+      setResult(null);
+      setPayload(null);
+      setBasePayload(null);
+      setPlanError(error instanceof Error ? error.message : "This audience composition is not supported.");
+    }
   };
 
   return (
@@ -632,7 +657,7 @@ export default function CohortPlanner() {
               <div className="mt-3 text-sm text-indigo-600">Loading dataset…</div>
             ) : liveStats ? (
               <div className="mt-3 rounded-xl bg-indigo-50 px-4 py-2 text-sm text-indigo-800">
-                Live planning engine connected · {liveStats.signals.toLocaleString()} audience signals · {liveStats.partners} partner sources · joint geo × age × gender cube
+                {liveStats.signals.toLocaleString()} catalogue signals · {liveStats.partners} partner sources · indicative demographic splits
               </div>
             ) : (
               <div className="mt-3 rounded-xl bg-indigo-50 px-4 py-2 text-sm text-indigo-800">
@@ -677,7 +702,8 @@ export default function CohortPlanner() {
                 <div className="mt-4">
                   <ExpressionEditor node={expr} onChange={setExpr} />
                 </div>
-                <button onClick={build} className="mt-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-7 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-200 hover:opacity-95">
+                {planError && <div role="alert" className="mt-3 border-l-2 border-border pl-3 text-sm text-muted-foreground">{planError}</div>}
+                <button onClick={build} disabled={planning} className="mt-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-7 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-200 hover:opacity-95">
                   Calculate Audience Scale
                 </button>
               </>
@@ -687,7 +713,7 @@ export default function CohortPlanner() {
           {/* metrics */}
           <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
             {[
-              { l: "Addressable Planning Universe", v: fmt(stats.vol) },
+              { l: "Raw Signal Volume · Not Unique People", v: fmt(stats.vol) },
               { l: "Audience Signals", v: stats.signals.toLocaleString() },
               { l: "Partner Sources", v: String(stats.partners) },
               { l: "Geo Tiers Available", v: String(stats.tiers) },
@@ -719,7 +745,7 @@ export default function CohortPlanner() {
                     <div className="text-xs uppercase tracking-wide text-slate-400">Available audience scale</div>
                     <div className="mt-1 text-2xl font-bold">{result.title}</div>
                     <div className="mt-3 bg-gradient-to-r from-indigo-600 to-cyan-500 bg-clip-text text-6xl font-extrabold text-transparent">{fmt(result.total)}</div>
-                    <div className="mt-1 text-xs text-slate-500">Real people, de-duplicated across partners</div>
+                    <div className="mt-1 text-xs text-slate-500">Modelled reach · indicative demographics · estimated partner overlap</div>
                   </div>
                   <span
                     className={`rounded-full px-3 py-1 text-xs font-semibold ${
@@ -729,6 +755,13 @@ export default function CohortPlanner() {
                     Planning confidence: {result.confidence}
                   </span>
                 </div>
+
+                {payload?.validation && (
+                  <div className="mt-4 border-l-2 border-border pl-3 text-sm text-muted-foreground">
+                    <div className="font-medium">Gemini evidence review: {payload.validation.status === "pass" ? "Passed" : "Passed with caveats"}</div>
+                    {(payload.validation.reasons || []).map((reason: string, index: number) => <div key={index} className="mt-1">{reason}</div>)}
+                  </div>
+                )}
 
                 {payload && (
                   <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -933,7 +966,7 @@ export default function CohortPlanner() {
               </div>
 
               <div className="xl:col-span-2">
-                <AudienceStrategy payload={payload} brief={query} />
+                <AudienceStrategy payload={payload} brief={result.title} />
               </div>
             </div>
           )}

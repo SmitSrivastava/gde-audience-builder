@@ -64,12 +64,13 @@ export async function embed(
   return out;
 }
 
-export async function gemini(system: string, user: string, schema: unknown, maxTokens = 1024) {
+export async function gemini(system: string, user: string, schema: unknown, maxTokens = 4096) {
   const token = await accessToken();
   const url =
     `https://${LOCATION}-aiplatform.googleapis.com/v1/projects/${PROJECT}/locations/${LOCATION}/publishers/google/models/${MODEL}:generateContent`;
   const r = await fetch(url, {
     method: "POST",
+    signal: AbortSignal.timeout(60000),
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       systemInstruction: { role: "system", parts: [{ text: system }] },
@@ -79,6 +80,7 @@ export async function gemini(system: string, user: string, schema: unknown, maxT
         topP: 0,
         candidateCount: 1,
         maxOutputTokens: maxTokens,
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: "application/json",
         ...(schema ? { responseSchema: schema } : {}),
         seed: 0,

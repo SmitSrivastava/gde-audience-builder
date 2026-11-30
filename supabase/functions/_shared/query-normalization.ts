@@ -1,4 +1,5 @@
 const BOOLEAN_PHRASES: Array<[RegExp, string]> = [
+  [/\band\s*\/\s*or\b/g, " __or__ "],
   [/\bbut\s+not\b/g, " __not__ "],
   [/\b(and also|plus also|who also|that also|along with|together with|combined with)\b/g, " __and__ "],
   [/\b(and|plus)\b/g, " __and__ "],
@@ -32,6 +33,9 @@ const FILLER_PHRASES = [
 ].sort((a, b) => b.length - a.length);
 
 const ALIASES: Array<[RegExp, string]> = [
+  [/\b(?:movie\s*goers?|moviegoers?|cinema\s*goers?)\b/g, "movie attendance"],
+  [/\b(?:college students?|college kids|undergraduates?|undergrads?)\b/g, "college student"],
+  [/\b(?:bangalore|bengaluru)\b/g, "bengaluru"],
   [/\bparty(?:ing|goers?)?\b/g, "party"],
   [/\bparty\s*\/\s*nightlife\b/g, "party"],
   [/\bnightlife\b/g, "party"],
@@ -121,6 +125,7 @@ export function semanticIrKey(ir: Record<string, unknown>): string {
       age_bucket: Array.isArray(dimensions.age_bucket) ? [...dimensions.age_bucket].sort() : [],
       gender_bucket: Array.isArray(dimensions.gender_bucket) ? [...dimensions.gender_bucket].sort() : [],
       city: dimensions.city ?? null,
+      region: dimensions.region ?? null,
       above_age: dimensions.above_age ?? null,
     },
     exclusions: Array.isArray(ir.exclusions)
